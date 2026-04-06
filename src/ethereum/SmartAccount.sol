@@ -10,21 +10,21 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {SIG_VALIDATION_SUCCESS, SIG_VALIDATION_FAILED} from "@account-abstraction/core/Helpers.sol";
 import {IEntryPoint} from "@account-abstraction/interfaces/IEntryPoint.sol";
 
-/// @title MinimalAccount
+/// @title SmartAccount
 /// @notice A minimal ERC-4337 smart contract account that supports owner-controlled execution
 /// and EntryPoint-driven UserOperation validation.
 /// @dev Implements IAccount so it can be used with the ERC-4337 EntryPoint. Only the owner
 /// or the EntryPoint can trigger execution. Signature validation uses ECDSA against the owner's address.
-contract MinimalAccount is IAccount, Ownable {
+contract SmartAccount is IAccount, Ownable {
     /// @notice Thrown when a function restricted to the EntryPoint is called by another address.
-    error MinimalAccount__NotFromEntryPoint();
+    error SmartAccount__NotFromEntryPoint();
 
     /// @notice Thrown when a function restricted to the EntryPoint or owner is called by another address.
-    error MinimalAccount__NotFromEntryPointOrOwner();
+    error SmartAccount__NotFromEntryPointOrOwner();
 
     /// @notice Thrown when a low-level call inside `execute` fails.
     /// @param result The raw revert data returned by the failed call.
-    error MinimalAccount__CallFailed(bytes result);
+    error SmartAccount__CallFailed(bytes result);
 
     /// @notice The ERC-4337 EntryPoint contract that is authorized to call this account.
     IEntryPoint private immutable i_entryPoint;
@@ -32,7 +32,7 @@ contract MinimalAccount is IAccount, Ownable {
     /// @notice Restricts a function to only be callable by the EntryPoint.
     modifier requireFromEntryPoint() {
         if (msg.sender != address(i_entryPoint)) {
-            revert MinimalAccount__NotFromEntryPoint();
+            revert SmartAccount__NotFromEntryPoint();
         }
         _;
     }
@@ -40,7 +40,7 @@ contract MinimalAccount is IAccount, Ownable {
     /// @notice Restricts a function to only be callable by the EntryPoint or the account owner.
     modifier requireFromEntryPointOrOwner() {
         if (msg.sender != address(i_entryPoint) && msg.sender != owner()) {
-            revert MinimalAccount__NotFromEntryPointOrOwner();
+            revert SmartAccount__NotFromEntryPointOrOwner();
         }
         _;
     }
@@ -68,7 +68,7 @@ contract MinimalAccount is IAccount, Ownable {
             functionData
         );
         if (!success) {
-            revert MinimalAccount__CallFailed(result);
+            revert SmartAccount__CallFailed(result);
         }
     }
 
