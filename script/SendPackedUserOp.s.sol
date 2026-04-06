@@ -15,13 +15,13 @@ contract SendPackedUserOp is Script {
     function generateSignedUserOperation(
         bytes memory callData,
         HelperConfig.NetworkConfig memory config,
-        address minimalAccount
+        address smartAccount
     ) public view returns (PackedUserOperation memory) {
         // Generate the unsigned data
-        uint256 nonce = IEntryPoint(config.entryPoint).getNonce(minimalAccount, 0);
+        uint256 nonce = IEntryPoint(config.entryPoint).getNonce(smartAccount, 0);
         PackedUserOperation memory userOp = _generateUnsignedUserOperation(
             callData,
-            minimalAccount,
+            smartAccount,
             nonce
         );
 

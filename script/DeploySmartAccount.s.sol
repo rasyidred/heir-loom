@@ -2,24 +2,24 @@
 pragma solidity 0.8.30;
 
 import {Script} from "forge-std/Script.sol";
-import {MinimalAccount} from "../src/ethereum/MinimalAccount.sol";
+import {SmartAccount} from "../src/ethereum/SmartAccount.sol";
 import {HelperConfig} from "./HelperConfig.s.sol";
 
-contract DeployMinimal is Script {
+contract DeploySmartAccount is Script {
     function run() public {}
 
-    function deployMinimalAccount()
+    function deploySmartAccount()
         public
-        returns (HelperConfig, MinimalAccount)
+        returns (HelperConfig, SmartAccount)
     {
         HelperConfig helperConfig = new HelperConfig();
         HelperConfig.NetworkConfig memory config = helperConfig.getConfig();
 
         vm.startBroadcast(config.account);
-        MinimalAccount minimalAccount = new MinimalAccount(config.entryPoint);
-        minimalAccount.transferOwnership(config.account);
+        SmartAccount smartAccount = new SmartAccount(config.entryPoint);
+        smartAccount.transferOwnership(config.account);
         vm.stopBroadcast();
 
-        return (helperConfig, minimalAccount);
+        return (helperConfig, smartAccount);
     }
 }

@@ -2,19 +2,19 @@
 pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
-import {MinimalAccount} from "src/ethereum/MinimalAccount.sol";
-import {DeployMinimal} from "script/DeployMinimal.s.sol";
+import {SmartAccount} from "src/ethereum/SmartAccount.sol";
+import {DeploySmartAccount} from "script/DeploySmartAccount.s.sol";
 import {HelperConfig} from "script/HelperConfig.s.sol";
 import {ERC20Mock} from "@openzeppelin/contracts/mocks/token/ERC20Mock.sol";
 import {SendPackedUserOp, PackedUserOperation, IEntryPoint} from "script/SendPackedUserOp.s.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
-contract MinimalAccountTest is Test {
+contract SmartAccountTest is Test {
     using MessageHashUtils for bytes32;
 
     HelperConfig helperConfig;
-    MinimalAccount minimalAccount;
+    SmartAccount smartAccount;
     ERC20Mock usdc;
     SendPackedUserOp sendPackedUserOp;
 
@@ -23,66 +23,66 @@ contract MinimalAccountTest is Test {
     uint256 constant AMOUNT = 1e18;
 
     function setUp() public {
-        DeployMinimal deployMinimal = new DeployMinimal();
-        (helperConfig, minimalAccount) = deployMinimal.deployMinimalAccount();
+        DeploySmartAccount deploySmartAccount = new DeploySmartAccount();
+        (helperConfig, smartAccount) = deploySmartAccount.deploySmartAccount();
         usdc = new ERC20Mock();
         sendPackedUserOp = new SendPackedUserOp();
     }
 
     // Steps:
     // USDC Mint
-    // msg.sender -> minimalAccount (with some ETH for gas)
+    // msg.sender -> smartAccount (with some ETH for gas)
     // approve some amount
     // USDC contract
     // Come from the entrypoint
     function testOwnerCanExecuteCommands() public {
         // Arrange
-        assertEq(usdc.balanceOf(address(minimalAccount)), 0);
+        assertEq(usdc.balanceOf(address(smartAccount)), 0);
         address dest = address(usdc);
         uint256 value = 0;
         bytes memory functionData = abi.encodeWithSelector(
             ERC20Mock.mint.selector,
-            address(minimalAccount),
+            address(smartAccount),
             AMOUNT
         );
         // Act
-        vm.prank(minimalAccount.owner());
-        minimalAccount.execute(dest, value, functionData);
+        vm.prank(smartAccount.owner());
+        smartAccount.execute(dest, value, functionData);
 
         // Assert
-        assertEq(usdc.balanceOf(address(minimalAccount)), AMOUNT);
+        assertEq(usdc.balanceOf(address(smartAccount)), AMOUNT);
     }
 
     function testNonOwnerCannotExecuteCommands() public {
         // Arrange
-        assertEq(usdc.balanceOf(address(minimalAccount)), 0);
+        assertEq(usdc.balanceOf(address(smartAccount)), 0);
         address dest = address(usdc);
         uint256 value = 0;
         bytes memory functionData = abi.encodeWithSelector(
             ERC20Mock.mint.selector,
-            address(minimalAccount),
+            address(smartAccount),
             AMOUNT
         );
         // Act & Assert
         vm.prank(randomUser);
         vm.expectRevert(
-            MinimalAccount.MinimalAccount__NotFromEntryPointOrOwner.selector
+            SmartAccount.SmartAccount__NotFromEntryPointOrOwner.selector
         );
-        minimalAccount.execute(dest, value, functionData);
+        smartAccount.execute(dest, value, functionData);
     }
 
     function testRecoverSignedOp() public {
         // Arrange
-        assertEq(usdc.balanceOf(address(minimalAccount)), 0);
+        assertEq(usdc.balanceOf(address(smartAccount)), 0);
         address dest = address(usdc);
         uint256 value = 0;
         bytes memory functionData = abi.encodeWithSelector(
             ERC20Mock.mint.selector,
-            address(minimalAccount),
+            address(smartAccount),
             AMOUNT
         );
         bytes memory executeCallData = abi.encodeWithSelector(
-            MinimalAccount.execute.selector,
+            SmartAccount.execute.selector,
             dest,
             value,
             functionData
@@ -91,7 +91,7 @@ contract MinimalAccountTest is Test {
             .generateSignedUserOperation(
                 executeCallData,
                 helperConfig.getConfig(),
-                address(minimalAccount)
+                address(smartAccount)
             );
         bytes32 userOperationHash = IEntryPoint(
             helperConfig.getConfig().entryPoint
@@ -103,7 +103,7 @@ contract MinimalAccountTest is Test {
             packedUserOp.signature
         );
         // Assert
-        assertEq(actualSigner, minimalAccount.owner());
+        assertEq(actualSigner, smartAccount.owner());
     }
 
     // 1. Sign user ops
@@ -111,16 +111,16 @@ contract MinimalAccountTest is Test {
     // 3. Assert the return is correct
     function testValidationOfUserOps() public {
         // Arrange
-        assertEq(usdc.balanceOf(address(minimalAccount)), 0);
+        assertEq(usdc.balanceOf(address(smartAccount)), 0);
         address dest = address(usdc);
         uint256 value = 0;
         bytes memory functionData = abi.encodeWithSelector(
             ERC20Mock.mint.selector,
-            address(minimalAccount),
+            address(smartAccount),
             AMOUNT
         );
         bytes memory executeCallData = abi.encodeWithSelector(
-            MinimalAccount.execute.selector,
+            SmartAccount.execute.selector,
             dest,
             value,
             functionData
@@ -129,19 +129,18 @@ contract MinimalAccountTest is Test {
             .generateSignedUserOperation(
                 executeCallData,
                 helperConfig.getConfig(),
-                address(minimalAccount)
+                address(smartAccount)
             );
         bytes32 userOperationHash = IEntryPoint(
             helperConfig.getConfig().entryPoint
         ).getUserOpHash(packedUserOp);
 
         uint256 missingAccountFunds = 1e18; // 1 ETH for testing purposes
-        vm.deal(address(minimalAccount), missingAccountFunds); // add this
+        vm.deal(address(smartAccount), missingAccountFunds);
 
         // Act
-
         vm.prank(helperConfig.getConfig().entryPoint);
-        uint256 validationData = minimalAccount.validateUserOp(
+        uint256 validationData = smartAccount.validateUserOp(
             packedUserOp,
             userOperationHash,
             missingAccountFunds
@@ -153,16 +152,16 @@ contract MinimalAccountTest is Test {
 
     function testEntryPointCanExecuteCommands() public {
         // Arrange
-        assertEq(usdc.balanceOf(address(minimalAccount)), 0);
+        assertEq(usdc.balanceOf(address(smartAccount)), 0);
         address dest = address(usdc);
         uint256 value = 0;
         bytes memory functionData = abi.encodeWithSelector(
             ERC20Mock.mint.selector,
-            address(minimalAccount),
+            address(smartAccount),
             AMOUNT
         );
         bytes memory executeCallData = abi.encodeWithSelector(
-            MinimalAccount.execute.selector,
+            SmartAccount.execute.selector,
             dest,
             value,
             functionData
@@ -171,10 +170,10 @@ contract MinimalAccountTest is Test {
             .generateSignedUserOperation(
                 executeCallData,
                 helperConfig.getConfig(),
-                address(minimalAccount)
+                address(smartAccount)
             );
 
-        vm.deal(address(minimalAccount), 1e18); // Fund the account with some ETH for gas
+        vm.deal(address(smartAccount), 1e18); // Fund the account with some ETH for gas
 
         PackedUserOperation[] memory ops = new PackedUserOperation[](1);
         ops[0] = packedUserOp;
@@ -185,6 +184,6 @@ contract MinimalAccountTest is Test {
         IEntryPoint(entryPoint).handleOps(ops, payable(randomUser));
 
         // Assert
-        assertEq(usdc.balanceOf(address(minimalAccount)), AMOUNT);
+        assertEq(usdc.balanceOf(address(smartAccount)), AMOUNT);
     }
 }
