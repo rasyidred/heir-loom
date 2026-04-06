@@ -19,7 +19,9 @@ remove :; rm --force .git/index.lock && rm -rf .gitmodules \
 # install dependencies, pinned to known-good versions
 install:
 	forge install foundry-rs/forge-std  \
-		&& forge install OpenZeppelin/openzeppelin-contracts
+		&& forge install OpenZeppelin/openzeppelin-contracts \
+		&& forge install smartcontractkit/chainlink-brownie-contracts \
+		&& forge install eth-infinitism/account-abstraction 
 
 # Obtain ABI in json
 abi :

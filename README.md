@@ -18,6 +18,9 @@ Replicate MetaMask's Paymaster feature — users pay transaction gas fees in USD
 
 # Implementation Phases (with Code)
 
+All phases build incrementally on the same file: `src/ethereum/Erc20Paymaster.sol`.
+No new files are created — the contract grows in place through each phase.
+
 ---
 
 ## Phase 1 — Minimal Paymaster (Baseline)
@@ -93,26 +96,32 @@ function _postOp(
 ### Deposit & Stake (required before any UserOp can be processed)
 
 The EntryPoint will reject all UserOps unless the Paymaster has:
+
 1. **ETH deposit** — covers the actual gas paid to bundlers
 2. **ETH stake** — required for bundler reputation (unstake delay applies)
 
-```solidity
-// Call once after deployment
-entryPoint.depositTo{value: 1 ether}(address(paymaster));
-entryPoint.addStake{value: 0.1 ether}(1 days); // 1 day unstake delay
-```
-
-Owner controls to manage funds:
+Both are already provided by `BasePaymaster` (via `Stakeable`). Call these once after deployment:
 
 ```solidity
-function withdrawDeposit(address payable to, uint256 amount) external onlyOwner {
-    entryPoint.withdrawTo(to, amount);
-}
+paymaster.deposit{value: 1 ether}();           // fund ETH deposit
+paymaster.addStake{value: 0.1 ether}(1 days);  // add stake, 1 day unstake delay
 ```
+
+Owner controls (all inherited — no code needed in `ERC20Paymaster`):
+
+| Function                 | Description                   |
+| ------------------------ | ----------------------------- |
+| `deposit()`              | Add ETH deposit to EntryPoint |
+| `withdrawTo(to, amount)` | Withdraw ETH deposit          |
+| `addStake(delay)`        | Add ETH stake                 |
+| `unlockStake()`          | Begin unstake cooldown        |
+| `withdrawStake(to)`      | Withdraw stake after delay    |
 
 ---
 
 ## Phase 2 — Add Balance Validation
+
+> **Location:** `_validatePaymasterUserOp` — add after the allowance check.
 
 ```solidity
 require(
@@ -121,11 +130,11 @@ require(
 );
 ```
 
-Add inside `_validatePaymasterUserOp`.
-
 ---
 
 ## Phase 3 — Safer Cost Handling (explicit maxCost use)
+
+> **Location:** `_validatePaymasterUserOp` — add before the allowance and balance checks.
 
 ```solidity
 uint256 maxTokenCost =
@@ -138,6 +147,8 @@ require(maxTokenCost > 0, "invalid cost");
 
 ## Phase 4 — Safe postOp Handling
 
+> **Location:** `_postOp` — replace the bare `token.transferFrom` call.
+
 ```solidity
 bool success = token.transferFrom(
     sender,
@@ -148,31 +159,20 @@ bool success = token.transferFrom(
 require(success, "token transfer failed");
 ```
 
-Optional soft-fail version:
-
-```solidity
-if (!success) {
-    emit TokenPaymentFailed(sender, actualTokenCost);
-}
-```
-
 ---
 
-## Phase 5 — Token Restriction
+## Phase 5 — Skipped
 
-```solidity
-address public immutable trustedToken;
-
-constructor(...) {
-    trustedToken = address(_token);
-}
-
-require(address(token) == trustedToken, "invalid token");
-```
+Redundant — Phase 6 enforces token validity via `supportedTokens` mapping,
+which is stricter than a single immutable address.
 
 ---
 
 ## Phase 6 — Multi-Token Support (USDC + USDT)
+
+> **Location:** Contract-level storage + new functions. Update `_validatePaymasterUserOp`
+> and `_postOp` to use `getTokenCost(token, cost)` instead of the single-token formula.
+> Remove `tokenPricePerEth` and `PRICE_DENOMINATOR` — replaced by per-token Chainlink feeds.
 
 Support USDC and USDT as payment tokens. Each token has its own Chainlink price feed,
 allowing accurate pricing even if one stablecoin depegs. A 10% buffer protects the
@@ -231,7 +231,11 @@ function withdrawToken(address token, address to, uint256 amount) external onlyO
 
 ## Phase 7 — Structured paymasterAndData
 
+> **Location:** `_validatePaymasterUserOp` — replace direct `userOp.sender` / `maxCost`
+> usage with decoded values from `userOp.paymasterAndData[84:]`.
+
 In v0.7, `paymasterAndData` layout is:
+
 ```
 [0:20]   paymaster address      (set by EntryPoint)
 [20:52]  paymasterVerificationGasLimit (uint128, packed)
@@ -263,6 +267,11 @@ require(tokenFromData == address(token), "token mismatch");
 ---
 
 ## Phase 8 — Signature-Based Authorization (Replay-Safe)
+
+> **Location:** Add `verifyingSigner` storage at contract level. Inside
+> `_validatePaymasterUserOp`, decode the signature from `paymasterAndData[84:]` and
+> verify it. Update the return to use `_packValidationData(false, validUntil, 0)`
+> instead of a bare `0`.
 
 The backend signs each UserOp approval. The hash must include `chainid` and
 `address(this)` — without them, a valid signature on one chain or contract can be
@@ -316,31 +325,29 @@ require(block.timestamp <= validUntil, "expired");
 
 ### Gas Limits
 
-```solidity
-require(userOp.callGasLimit < 1_000_000, "gas too high");
-require(userOp.verificationGasLimit < 500_000, "verification gas too high");
-```
+> **Location:** `_validatePaymasterUserOp` — add at the top before cost calculations.
+> In v0.7 the gas fields are packed inside `accountGasLimits` (bytes32) — unpack first:
 
-> In v0.7 these are packed inside `accountGasLimits` (bytes32). Unpack them first:
-> ```solidity
-> uint128 verificationGasLimit = uint128(uint256(userOp.accountGasLimits) >> 128);
-> uint128 callGasLimit = uint128(uint256(userOp.accountGasLimits));
-> ```
+```solidity
+uint128 verificationGasLimit = uint128(uint256(userOp.accountGasLimits) >> 128);
+uint128 callGasLimit = uint128(uint256(userOp.accountGasLimits));
+
+require(callGasLimit < 1_000_000, "gas too high");
+require(verificationGasLimit < 500_000, "verification gas too high");
+```
 
 ### Owner Controls
 
-```solidity
-function setTokenPrice(uint256 newPrice) external onlyOwner {
-    tokenPricePerEth = newPrice;
-}
+> **Location:** New top-level functions on `ERC20Paymaster`. `withdrawToken` replaces
+> the single-token version from Phase 6 — already added there.
 
-function withdrawToken(address to, uint256 amount)
-    external
-    onlyOwner
-{
-    token.transfer(to, amount);
-}
+```solidity
+function addToken(address token, address feed, uint8 decimals) external onlyOwner { ... }
+function removeToken(address token) external onlyOwner { ... }
+function withdrawToken(address token, address to, uint256 amount) external onlyOwner { ... }
 ```
+
+These are already defined in Phase 6. No additional owner controls needed.
 
 ---
 
@@ -366,29 +373,60 @@ postOp() — pulls USDC or USDT from user, handles all three PostOpMode cases
 
 # Testing
 
-## Core
+Test file: `test/ERC20PaymasterTest.t.sol`
 
-- Pay with token
-- Insufficient allowance
-- Insufficient balance
+## Tier 1 — Security-critical
 
-## Deposit & Stake
+**Signature validation (`_validateSignature`)**
+- Valid signer → `validationData` has `sigFailed = false`
+- Wrong signer → `validationData` has `sigFailed = true`
+- Tampered fields (change `maxTokenCost` after signing) → sig fails
+- Expired `validUntil` → EntryPoint rejects (test via `handleOps`)
+- Replay: same signature, different nonce → sig fails (nonce bound)
 
-- Paymaster has no deposit → bundler rejects
-- Paymaster has deposit but no stake → bundler rejects
+**Token gating**
+- Unsupported token → reverts `UnsupportedToken`
+- Removed token (was supported, then `removeToken`) → reverts
 
-## Advanced
+**Gas limit abuse**
+- `callGasLimit >= 1_000_000` → reverts `GasTooHigh`
+- `verificationGasLimit >= 500_000` → reverts `GasTooHigh`
+- Both just under limits → passes
 
-- Signature validation
-- Expiry
-- Gas abuse
-- `postOpReverted` mode — ensure no infinite revert loop
-- ETH price spike — ensure Paymaster doesn't lose money
-- Unsupported token rejected
-- Stale price feed rejected
-- Cross-chain signature replay rejected
-- Cross-contract signature replay rejected
-- USDC and USDT both accepted end-to-end
+## Tier 2 — Financial correctness
+
+**Price feed (`getTokenCost`)**
+- Correct math: known ETH cost + known ETH/USD price → expected USDC amount (with 110% buffer)
+- Stale price (>1 hour) → reverts `stale price`
+- Zero / negative price → reverts `invalid price`
+
+**postOp charging**
+- `opSucceeded` → `transferFrom` called with correct `actualTokenCost`
+- `opReverted` → still charges (gas was spent)
+- `postOpReverted` → returns early, no charge (prevents infinite loop)
+- Insufficient allowance at postOp time → reverts `TransferFailed`
+
+**Balance / Allowance checks in validation**
+- Insufficient allowance → reverts `InsufficientAllowance`
+- Insufficient balance → reverts `InsufficientBalance`
+- `maxTokenCost = 0` → reverts `InvalidCost`
+
+## Tier 3 — Access control
+
+- `addToken` / `removeToken` / `setVerifyingSigner` / `withdrawToken` — only owner
+- Non-owner calls → reverts
+- `withdrawToken` transfers correct amount to correct address
+
+## Tier 4 — Integration (end-to-end)
+
+- SmartAccount executes a mint via EntryPoint, paymaster sponsors gas, USDC deducted from user
+- Same flow with USDT — both tokens work
+
+## Mocks
+
+- `ERC20Mock` — from OpenZeppelin (`@openzeppelin/contracts/mocks/token/ERC20Mock.sol`)
+- `MockV3Aggregator` — from Chainlink (`lib/chainlink-brownie-contracts/contracts/src/v0.8/tests/MockV3Aggregator.sol`)
+- Signer keypair — use `vm.sign()` with test private key
 
 ---
 
