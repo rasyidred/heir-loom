@@ -221,335 +221,6 @@ The paymaster is essentially **fronting ETH and accepting USDC** — same busine
 model as a currency exchange. The 10% `BUFFER_BPS` is the spread / safety margin
 against gas price volatility between validation and `postOp`.
 
----
-
-# Implementation Phases
-
-> **This section documents the from-scratch build of `Erc20Paymaster.sol`.**
-> The contract grows incrementally through 9 phases, all in the same file. Use
-> this as a reading guide to understand each design decision in isolation.
-
-## Phase 1 — Minimal Paymaster (Baseline)
-
-### Contract Skeleton
-
-```solidity
-contract ERC20Paymaster is BasePaymaster {
-    IERC20 public immutable token;
-    uint256 public tokenPricePerEth;
-    uint256 public constant PRICE_DENOMINATOR = 1e18;
-
-    constructor(
-        IEntryPoint _entryPoint,
-        IERC20 _token,
-        uint256 _price
-    ) BasePaymaster(_entryPoint, msg.sender) {
-        token = _token;
-        tokenPricePerEth = _price;
-    }
-}
-```
-
-### Validation (minimal)
-
-```solidity
-// v0.7 signature: PackedUserOperation, not UserOperation
-function _validatePaymasterUserOp(
-    PackedUserOperation calldata userOp,
-    bytes32,
-    uint256 maxCost
-) internal override returns (bytes memory context, uint256 validationData) {
-    uint256 maxTokenCost =
-        (maxCost * tokenPricePerEth) / PRICE_DENOMINATOR;
-
-    require(
-        token.allowance(userOp.sender, address(this)) >= maxTokenCost,
-        "insufficient allowance"
-    );
-
-    context = abi.encode(userOp.sender, maxTokenCost);
-    return (context, 0);
-}
-```
-
-### postOp
-
-```solidity
-// mode must be handled — EntryPoint passes one of three states:
-//   opSucceeded     → execution succeeded, charge normally
-//   opReverted      → execution reverted, still charge (gas was spent)
-//   postOpReverted  → this postOp itself failed on a previous call; handle carefully
-function _postOp(
-    PostOpMode mode,
-    bytes calldata context,
-    uint256 actualGasCost,
-    uint256 actualUserOpFeePerGas
-) internal override {
-    if (mode == PostOpMode.postOpReverted) {
-        // postOp is being retried after a prior failure — skip to avoid infinite revert loop
-        return;
-    }
-
-    (address sender, ) = abi.decode(context, (address, uint256));
-
-    uint256 actualTokenCost =
-        (actualGasCost * tokenPricePerEth) / PRICE_DENOMINATOR;
-
-    token.transferFrom(sender, address(this), actualTokenCost);
-}
-```
-
-### Deposit & Stake (required before any UserOp can be processed)
-
-The EntryPoint will reject all UserOps unless the Paymaster has:
-
-1. **ETH deposit** — covers the actual gas paid to bundlers
-2. **ETH stake** — required for bundler reputation (unstake delay applies)
-
-Both are already provided by `BasePaymaster` (via `Stakeable`). Call these once after deployment:
-
-```solidity
-paymaster.deposit{value: 1 ether}();           // fund ETH deposit
-paymaster.addStake{value: 0.1 ether}(1 days);  // add stake, 1 day unstake delay
-```
-
-Owner controls (all inherited — no code needed in `ERC20Paymaster`):
-
-| Function                 | Description                   |
-| ------------------------ | ----------------------------- |
-| `deposit()`              | Add ETH deposit to EntryPoint |
-| `withdrawTo(to, amount)` | Withdraw ETH deposit          |
-| `addStake(delay)`        | Add ETH stake                 |
-| `unlockStake()`          | Begin unstake cooldown        |
-| `withdrawStake(to)`      | Withdraw stake after delay    |
-
----
-
-## Phase 2 — Add Balance Validation
-
-> **Location:** `_validatePaymasterUserOp` — add after the allowance check.
-
-```solidity
-require(
-    token.balanceOf(userOp.sender) >= maxTokenCost,
-    "insufficient balance"
-);
-```
-
----
-
-## Phase 3 — Safer Cost Handling (explicit maxCost use)
-
-> **Location:** `_validatePaymasterUserOp` — add before the allowance and balance checks.
-
-```solidity
-uint256 maxTokenCost =
-    (maxCost * tokenPricePerEth) / PRICE_DENOMINATOR;
-
-require(maxTokenCost > 0, "invalid cost");
-```
-
----
-
-## Phase 4 — Safe postOp Handling
-
-> **Location:** `_postOp` — replace the bare `token.transferFrom` call.
-
-```solidity
-bool success = token.transferFrom(
-    sender,
-    address(this),
-    actualTokenCost
-);
-
-require(success, "token transfer failed");
-```
-
----
-
-## Phase 5 — Skipped
-
-Redundant — Phase 6 enforces token validity via `supportedTokens` mapping,
-which is stricter than a single immutable address.
-
----
-
-## Phase 6 — Multi-Token Support (USDC + USDT)
-
-> **Location:** Contract-level storage + new functions. Update `_validatePaymasterUserOp`
-> and `_postOp` to use `getTokenCost(token, cost)` instead of the single-token formula.
-> Remove `tokenPricePerEth` and `PRICE_DENOMINATOR` — replaced by per-token Chainlink feeds.
-
-Support USDC and USDT as payment tokens. Each token has its own Chainlink price feed,
-allowing accurate pricing even if one stablecoin depegs. A 10% buffer protects the
-Paymaster against gas price spikes between validation and `postOp`.
-
-### Storage
-
-```solidity
-mapping(address => bool) public supportedTokens;
-mapping(address => AggregatorV3Interface) public tokenPriceFeeds;
-mapping(address => uint8) public tokenDecimals;
-
-uint256 public constant STALENESS_THRESHOLD = 1 hours;
-uint256 public constant BUFFER_BPS = 11000; // 110% buffer
-```
-
-### Cost calculation
-
-```solidity
-function getTokenCost(address token, uint256 ethCost) public view returns (uint256) {
-    require(supportedTokens[token], "unsupported token");
-    (, int256 price,, uint256 updatedAt,) = tokenPriceFeeds[token].latestRoundData();
-    require(price > 0, "invalid price");
-    require(block.timestamp - updatedAt <= STALENESS_THRESHOLD, "stale price");
-
-    // ETH/USD feed: 8 decimals. USDC/USDT: 6 decimals.
-    // tokenCost = ethCost (wei) * ethPriceUSD / 1e8 / 1e(18 - tokenDecimals)
-    uint256 rawCost = (ethCost * uint256(price)) / 1e8;
-    uint256 normalized = rawCost / (10 ** (18 - tokenDecimals[token]));
-    return (normalized * BUFFER_BPS) / 10000;
-}
-```
-
-### Owner controls
-
-```solidity
-function addToken(address token, address feed, uint8 decimals) external onlyOwner {
-    supportedTokens[token] = true;
-    tokenPriceFeeds[token] = AggregatorV3Interface(feed);
-    tokenDecimals[token] = decimals;
-}
-
-function removeToken(address token) external onlyOwner {
-    supportedTokens[token] = false;
-}
-
-function withdrawToken(address token, address to, uint256 amount) external onlyOwner {
-    IERC20(token).transfer(to, amount);
-}
-```
-
-> Register USDC and USDT after deployment by calling `addToken` for each with their
-> respective Chainlink ETH/USD (or token/USD) feed addresses and `decimals = 6`.
-
----
-
-## Phase 7 — Structured paymasterAndData
-
-> **Location:** `_validatePaymasterUserOp` — replace direct `userOp.sender` / `maxCost`
-> usage with decoded values from `userOp.paymasterAndData[52:]`.
-
-In v0.7, `paymasterAndData` layout is:
-
-```
-[0:20]   paymaster address               (20 bytes)
-[20:36]  paymasterVerificationGasLimit   (uint128, 16 bytes)
-[36:52]  paymasterPostOpGasLimit         (uint128, 16 bytes)
-[52:]    custom data
-```
-
-Your custom data starts at offset 52, not 20. (`uint128` packs into 16 bytes,
-not 32 — the gas-limit fields are tightly packed, not abi-encoded.)
-
-### Encoding (off-chain)
-
-```solidity
-abi.encode(
-    address(token),
-    uint256 maxTokenCost
-);
-// prepend to paymasterAndData at offset 52
-```
-
-### Decoding (on-chain)
-
-```solidity
-(address tokenFromData, uint256 maxTokenCost) =
-    abi.decode(userOp.paymasterAndData[52:], (address, uint256));
-
-require(tokenFromData == address(token), "token mismatch");
-```
-
----
-
-## Phase 8 — Signature-Based Authorization (Replay-Safe)
-
-> **Location:** Add `verifyingSigner` storage at contract level. Inside
-> `_validatePaymasterUserOp`, decode the signature from `paymasterAndData[52:]` and
-> verify it. Update the return to use `_packValidationData(false, validUntil, 0)`
-> instead of a bare `0`.
-
-The backend signs each UserOp approval. The hash must include `chainid` and
-`address(this)` — without them, a valid signature on one chain or contract can be
-replayed on another. `userOp.nonce` prevents the same signed approval being reused
-by the same sender.
-
-### Storage
-
-```solidity
-address public verifyingSigner;
-```
-
-### Extended Encoding (off-chain, at offset 52)
-
-```solidity
-abi.encode(
-    address token,        // which token user pays with
-    uint256 maxTokenCost, // max tokens the paymaster may charge
-    uint256 validUntil,   // expiry timestamp
-    bytes signature       // signer's signature over the hash below
-);
-```
-
-### Hash + Verify
-
-```solidity
-bytes32 hash = keccak256(
-    abi.encode(
-        userOp.sender,
-        userOp.nonce,    // prevents same-user replay
-        address(token),  // token being used
-        maxTokenCost,
-        validUntil,
-        block.chainid,   // prevents cross-chain replay
-        address(this)    // prevents cross-contract replay
-    )
-);
-
-address recovered = ECDSA.recover(
-    MessageHashUtils.toEthSignedMessageHash(hash),
-    signature
-);
-
-require(recovered == verifyingSigner, "invalid signature");
-require(block.timestamp <= validUntil, "expired");
-```
-
----
-
-## Phase 9 — Production Hardening
-
-### Gas Limits
-
-> **Location:** `_validatePaymasterUserOp` — add at the top before cost calculations.
-> In v0.7 the gas fields are packed inside `accountGasLimits` (bytes32) — unpack first:
-
-```solidity
-uint128 verificationGasLimit = uint128(uint256(userOp.accountGasLimits) >> 128);
-uint128 callGasLimit = uint128(uint256(userOp.accountGasLimits));
-
-require(callGasLimit < 1_000_000, "gas too high");
-require(verificationGasLimit < 500_000, "verification gas too high");
-```
-
-### Owner Controls
-
-`addToken`, `removeToken`, `withdrawToken`, `setVerifyingSigner` are all defined
-in earlier phases. No additional owner controls needed.
-
----
-
 # Testing
 
 Tests are organized into tiered files all sharing [`test/Base.t.sol`](test/Base.t.sol)
@@ -707,84 +378,371 @@ Ordered from lowest to highest risk:
 > (Pimlico's `SingletonPaymaster`) and treats the contracts in this repo as
 > reference / learning artifacts only.
 
-## Decision: stay on v0.7
+## Why the backend only does one thing
 
-v0.8 is out and brings EIP-7702 + EIP-712 typed signatures, but tooling, audited
-paymasters, and bundler infra are still catching up. For a 2-week ship, **v0.7
-gives you the most mature stack**. Plan a v0.8 migration as a follow-up.
+The **only hard requirement** for a backend is that the `verifyingSigner` private
+key cannot live on the client device. If it did, anyone could extract it, sign
+unlimited paymaster approvals, and drain your ETH deposit.
 
-## What to cut
+Everything else — building UserOps, estimating gas, submitting to the bundler —
+is just JSON-RPC. Flutter can do all of that directly using `web3dart` + `dio`.
+You already understand the UserOp layout from building `Erc20Paymaster.sol` from
+scratch. No JS SDK needed.
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                        USER'S DEVICE                         │
+│                                                              │
+│  ┌────────────────────────────────────────────────────────┐  │
+│  │                    Flutter App                         │  │
+│  │                                                        │  │
+│  │  web3dart + dio                                        │  │
+│  │  ┌──────────────────────────────────────────────────┐  │  │
+│  │  │ 1. encode callData                               │  │  │
+│  │  │ 2. build PackedUserOperation (v0.7 layout)       │  │  │
+│  │  │ 3. POST /sponsor  → get paymasterAndData         │  │  │
+│  │  │ 4. sign UserOp hash (via WalletConnect)          │  │  │
+│  │  │ 5. POST Pimlico RPC: eth_sendUserOperation       │  │  │
+│  │  │ 6. poll eth_getUserOperationReceipt              │  │  │
+│  │  └──────────────────────────────────────────────────┘  │  │
+│  │                                                        │  │
+│  │  walletconnect_flutter_v2                              │  │
+│  │  ┌──────────────────────────────────────────────────┐  │  │
+│  │  │ WalletConnect v2 session → user's EOA            │  │  │
+│  │  │ signs UserOp hash in user's wallet               │  │  │
+│  │  └──────────────────────────────────────────────────┘  │  │
+│  └────────────────────────────────────────────────────────┘  │
+└───────────────────────┬──────────────────────────────────────┘
+                        │
+          ┌─────────────┴──────────────┐
+          │ POST /sponsor              │ direct JSON-RPC
+          ▼                            ▼
+┌─────────────────────┐     ┌──────────────────────────┐
+│  Signer Backend     │     │   Pimlico Bundler (RPC)  │
+│  (~50 LOC)          │     │                          │
+│                     │     │  eth_sendUserOperation   │
+│  ONLY does:         │     │  eth_estimateUserOpGas   │
+│  1. check spend cap │     │  eth_getUserOpReceipt    │
+│  2. sign hash       │     └────────────┬─────────────┘
+│  3. return pmd      │                  │ handleOps()
+│                     │                  │
+│  verifyingSigner    │                  │
+│  key (KMS)          │                  │
+└─────────────────────┘                  │
+                          ┌──────────────▼──────────────────────────────────┐
+                          │           Ethereum L1 Mainnet                   │
+                          │                                                 │
+                          │  ┌───────────────────────────────────────────┐  │
+                          │  │  EntryPoint (singleton)                   │  │
+                          │  │  0x0000000071727De22E5E9d8BAf0edAc6f37da032  │
+                          │  └────────┬──────────────────┬───────────────┘  │
+                          │           │                  │                  │
+                          │           ▼                  ▼                  │
+                          │  ┌──────────────┐  ┌────────────────────────┐  │
+                          │  │    Kernel    │  │   SingletonPaymaster   │  │
+                          │  │ SmartAccount │  │   (Pimlico, audited)   │  │
+                          │  │              │  │                        │  │
+                          │  │ execute()    │  │ validatePaymaster      │  │
+                          │  │ executeBatch │  │ UserOp()               │  │
+                          │  └──────┬───────┘  │ postOp() → pull USDC  │  │
+                          │         │          └──────────┬─────────────┘  │
+                          │         │ call               │ transferFrom    │
+                          │         ▼                    ▼                 │
+                          │  ┌──────────────┐    ┌─────────────┐          │
+                          │  │   Target     │    │    USDC     │          │
+                          │  │  Contract    │    │   (ERC-20)  │          │
+                          │  │ (swap/our    │    └─────────────┘          │
+                          │  │   app/etc)   │                             │
+                          │  └──────────────┘                             │
+                          │                                               │
+                          │  ┌───────────────────────────────────────┐   │
+                          │  │  Chainlink ETH/USD                    │   │
+                          │  │  0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419│
+                          │  └───────────────────────────────────────┘   │
+                          └───────────────────────────────────────────────┘
+```
+
+## Component responsibilities
+
+| Component | Who owns it | Responsibility |
+|---|---|---|
+| **Flutter app** | Us | UI, build `PackedUserOperation`, call `/sponsor`, sign via WalletConnect, submit to Pimlico, poll receipt |
+| **Signer backend** | Us | The only server-side component. Checks spend caps, signs paymaster approval hash, returns `paymasterAndData`. ~50 LOC. |
+| **`verifyingSigner` key** | Us | Lives in KMS on the backend. **Never on client.** Compromise = attacker drains deposit. |
+| **Pimlico bundler** | Pimlico | JSON-RPC endpoint Flutter calls directly — simulate, batch, submit `handleOps`, pay gas in ETH |
+| **EntryPoint** | eth-infinitism | On-chain singleton — validates account + paymaster, executes call, charges deposit |
+| **Kernel smart account** | ZeroDev (audited) | User's on-chain wallet — `execute` / `executeBatch`, validates owner ECDSA signature |
+| **SingletonPaymaster** | Pimlico (audited) | Holds ETH deposit, validates approval signature, pulls USDC from user in `postOp` |
+| **USDC** | Circle | Token user pays with (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`). User approves paymaster once. |
+| **Chainlink ETH/USD** | Chainlink | On-chain price feed (`0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419`) — converts gas cost → USDC |
+
+## Data flow: one sponsored UserOp
+
+```
+1. Flutter encodes callData
+   └─ e.g. executeBatch([approve(paymaster, MAX), swap(...)])
+
+2. Flutter builds PackedUserOperation (v0.7 layout, using web3dart)
+   └─ sender=kernelAccount, nonce, callData, gasLimits, paymasterAndData=empty
+
+3. Flutter → GET Pimlico RPC: eth_estimateUserOperationGas
+   └─ fill in gas limits
+
+4. Flutter → POST /sponsor  (our backend, ~50 LOC)
+   ├─ check: user daily spend < cap, global daily spend < cap
+   ├─ sign H(sender, nonce, USDC, maxTokenCost, validUntil, chainid, paymaster)
+   └─ return paymasterAndData
+
+5. Flutter injects paymasterAndData into UserOp
+
+6. Flutter → WalletConnect: sign UserOp hash
+   └─ user approves in their wallet → signature
+
+7. Flutter → POST Pimlico RPC: eth_sendUserOperation
+   └─ fully signed UserOp submitted
+
+8. Pimlico bundles + calls EntryPoint.handleOps() on L1
+
+9. EntryPoint — VALIDATION PHASE
+   ├─ Kernel.validateUserOp() — verifies owner ECDSA signature
+   └─ SingletonPaymaster.validatePaymasterUserOp()
+       ├─ unpack gas limits from accountGasLimits
+       ├─ decode (token, maxTokenCost, validUntil, sig) from paymasterAndData[52:]
+       ├─ check USDC allowance + balance ≥ maxTokenCost
+       └─ verify backend signature (replay-safe: nonce + chainid + paymaster addr)
+
+10. EntryPoint — EXECUTION PHASE
+    └─ Kernel.executeBatch() → target contract calls
+
+11. EntryPoint — POSTOP PHASE
+    └─ SingletonPaymaster.postOp()
+        ├─ getTokenCost(actualGasCost) via Chainlink ETH/USD
+        └─ USDC.transferFrom(user → paymaster)
+
+12. Flutter polls eth_getUserOperationReceipt → shows "done"
+```
+
+## Locked scope
+
+| Item | Decision | Notes |
+|---|---|---|
+| **Goal** | Users of our dApp pay gas in USDC | Our own paymaster, our own users — not MetaMask's feature |
+| **Target chain** | **Ethereum L1 mainnet** | Test on Sepolia first |
+| **ERC-4337 version** | **v0.7** | v0.8 tooling/audits not mature enough for a 2-week ship |
+| **Bundler** | **Pimlico free tier** | Direct JSON-RPC from Flutter. No SDK needed. |
+| **Paymaster contract** | **Pimlico `SingletonPaymaster`** (audited, v0.7, ERC-20 mode) | Do NOT ship the hand-written one with real money |
+| **Smart account** | **Kernel** (ZeroDev, audited) | `execute` + `executeBatch`, most production-deployed |
+| **Token at launch** | **USDC only** (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`) | Add USDT post-ship |
+| **Chainlink feed** | ETH/USD on mainnet (`0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419`) | |
+| **User actions** | Transfer, swap, contract call to own smart contract | `executeBatch` for approve + swap in one UserOp |
+| **Auth** | **WalletConnect v2 only at launch** | In-app key generation post-ship (needs recovery story) |
+| **Frontend** | **Flutter** + `web3dart` + `dio` + `walletconnect_flutter_v2` | Builds UserOp + calls Pimlico directly |
+| **Backend** | Any language, ~50 LOC | **Only** holds `verifyingSigner` key + spend caps. No JS/permissionless.js needed. |
+| **Key storage** | Env var (week 1) → AWS KMS / GCP KMS (week 2) | Never in frontend, never in repo |
+
+## L1 mainnet cost reality
+
+| Item | Estimated cost |
+|---|---|
+| Deploy `SingletonPaymaster` | ~0.02–0.1 ETH ($60–$300) |
+| EntryPoint stake | 0.1 ETH ($300) |
+| Initial paymaster ETH deposit | 0.5–1 ETH minimum (~$1,500–$3,000) |
+| Cost per sponsored UserOp | ~$5–$30 in gas |
+| VPS for backend + bundler EOA float | $5–20/mo + ~0.5 ETH working capital |
+
+**Implication:** every bug on mainnet costs real money. Sepolia must be rock solid
+before a single mainnet transaction is attempted.
+
+## What to cut for 2 weeks
 
 | Cut | Why it's safe |
 |---|---|
-| ❌ Hand-written `Erc20Paymaster.sol` | Use audited `SingletonPaymaster`. Keep this repo as docs. |
-| ❌ Hand-written `SmartAccount.sol` | Use Kernel / Safe / SimpleAccount (audited). |
-| ❌ Self-hosted bundler | Pimlico/Alchemy free tier. Switch later if needed. |
-| ❌ EIP-7702 / v0.8 | Tooling not mature enough for a 2-week ship. |
-| ❌ Audit | You're not deploying your own contracts → nothing to audit. |
-| ❌ Custom price feed logic | `SingletonPaymaster` handles this. |
-| ❌ Multi-token at launch | Ship USDC only. Add USDT in a follow-up. |
+| ❌ Hand-written `Erc20Paymaster.sol` for production | Use audited `SingletonPaymaster`. This repo stays as the learning reference. |
+| ❌ Hand-written `SmartAccount.sol` for production | Use Kernel (audited). |
+| ❌ Self-hosted bundler | Pimlico free tier. Switch later if volume justifies it. |
+| ❌ EIP-7702 / v0.8 | Tooling/audits not mature enough. Plan v0.8 migration post-ship. |
+| ❌ Contract audit | Not deploying our own contracts → nothing to audit. |
+| ❌ USDT at launch | USDC only. Add USDT in follow-up. |
+| ❌ In-app key generation | WalletConnect only at launch. In-app keys need secure storage + recovery flow — 2–3 extra days. |
+| ❌ Multi-chain | L1 only. Multichain is a separate project. |
 
 ## What carries over from this repo
 
 - **Deep understanding of every layer** — when `SingletonPaymaster` reverts on
-  testnet, you'll know exactly why because you wrote the same logic.
+  Sepolia, you'll know exactly why because you wrote the same logic.
 - **Test infrastructure** ([`test/Base.t.sol`](test/Base.t.sol)) — adapt to test
   your integration with `SingletonPaymaster`.
-- **Architecture / flow docs** — directly reusable as project documentation.
-- **Backend signer design** — the hash you sign is essentially the same; just
-  match `SingletonPaymaster`'s expected format.
+- **Architecture / flow docs** in this README — directly reusable as technical docs.
+- **Backend signer design** — the approval hash is essentially the same shape;
+  just match `SingletonPaymaster`'s encoding.
 
-## Week 1 — Wire it up on testnet
+## Week 1 — Wire it up on Sepolia
 
-**Day 1–2: Decide scope, pick stack**
-- Target chain: pick **one** (Base or Arbitrum — cheap gas, mature AA support)
-- Bundler: Pimlico free tier (zero setup)
-- Paymaster contract: **fork Pimlico's `SingletonPaymaster`** (audited, v0.7, ERC-20 mode built-in)
-- Smart account: Kernel, Safe, or SimpleAccount (audited)
-- Frontend SDK: `permissionless.js` (handles UserOp construction, signing, bundler RPC)
+**Day 1–2: Repo + stack setup**
 
-**Day 3–4: Deploy + fund on testnet**
-- Deploy `SingletonPaymaster` to Sepolia / Base Sepolia
-- Fund ETH deposit + stake on EntryPoint
-- Configure supported tokens (USDC testnet)
-- Set `verifyingSigner` address
+Two repos:
+- `signer-backend` — the one server-side component (~50 LOC). Any language you're
+  comfortable with (Go, Python, Node — it's just an HTTP server + ECDSA signing).
+- `dapp-flutter` — the Flutter app
 
-**Day 5–7: Backend signer**
-- Tiny Express/Fastify service, ~150 LOC
-- `POST /sponsor` → reads UserOp, checks policy (rate limit, allowlist), signs the approval hash, returns `paymasterAndData`
-- Key in env var for now (move to KMS in week 2)
-- Deploy to Railway/Fly.io ($5/mo)
+Flutter dependencies (`pubspec.yaml`):
+```yaml
+web3dart: ^2.7.3           # ABI encoding, ECDSA, RPC
+dio: ^5.0.0                # HTTP client for Pimlico RPC + backend calls
+walletconnect_flutter_v2: ^2.x  # WalletConnect session
+convert: ^3.1.1            # hex encoding helpers
+```
 
-## Week 2 — Frontend, harden, mainnet
+Backend dependencies (example in Node):
+```
+fastify  ethers (for keccak256 + signMessage)  dotenv
+```
 
-**Day 8–10: Frontend integration**
-- React + viem + `permissionless.js`
-- Connect wallet → derive smart account → build UserOp → call your `/sponsor` → submit via Pimlico bundler
-- One end-to-end happy path: user clicks button, transaction lands, USDC deducted
+Accounts needed:
+- Pimlico API key (free tier): https://dashboard.pimlico.io
+- Deployer EOA with Sepolia ETH (use a hardware wallet or a fresh key in a safe place)
+- Sepolia USDC: mint from Circle's faucet or use a test ERC-20
 
-**Day 11–12: Harden**
-- Move signer key to AWS KMS / GCP KMS / Turnkey
-- Add basic rate limiting + allowlist on backend
-- Add monitoring: Sentry on backend, alerts on bundler errors
-- Test all failure modes: insufficient balance, expired signature, wrong chain
+**Day 3–4: Deploy + fund on Sepolia**
+
+```bash
+# install as a Foundry dependency (same as all other libs in this repo)
+forge install pimlicolabs/singleton-paymaster
+
+# add to remappings.txt
+echo "@singleton-paymaster/=lib/singleton-paymaster/" >> remappings.txt
+
+# deploy to Sepolia
+forge script script/Deploy.s.sol --rpc-url $SEPOLIA_RPC --broadcast
+```
+
+After deployment:
+```solidity
+paymaster.deposit{value: 0.5 ether}();
+paymaster.addStake{value: 0.1 ether}(1 days);
+paymaster.addToken(SEPOLIA_USDC, SEPOLIA_ETH_USD_FEED, 6);
+paymaster.setVerifyingSigner(BACKEND_SIGNER_ADDRESS);
+```
+
+Smoke test — call `getTokenCost(USDC, 0.01 ether)` and verify the result
+is a reasonable USDC amount (~$20–30 range at $2000/ETH). If it returns
+garbage, your price feed address is wrong.
+
+**Day 5–7: Signer backend**
+
+`POST /sponsor` — the entire backend:
+```
+receive: { userOp, token }
+
+1. decode sender + nonce from userOp
+2. check: user_daily_spend[sender] < $50
+3. check: global_daily_spend < $500
+4. compute maxTokenCost = getTokenCost(token, estimatedGas)  ← call on-chain
+5. sign: keccak256(abi.encode(sender, nonce, token, maxTokenCost,
+                              validUntil, chainid, paymasterAddr))
+6. return: paymasterAndData (packed bytes)
+```
+
+Deploy to Railway or Fly.io. **Test every case with `curl` before
+touching Flutter:**
+```bash
+# happy path
+curl -X POST https://your-backend/sponsor -d '{"userOp": {...}, "token": "0xUSDC"}'
+
+# should reject: user over daily cap
+# should reject: global cap hit
+# should reject: malformed userOp
+```
+
+## Week 2 — Flutter, harden, mainnet
+
+**Day 8–10: Flutter integration**
+
+Step by step — do each in isolation before combining:
+
+1. **WalletConnect session** → get user's EOA address
+2. **Derive Kernel account address** from EOA (counterfactual — no deploy tx needed)
+   ```dart
+   // Kernel account address is deterministic from the EOA owner address
+   // Call Kernel factory's getAddress(owner, index) as a staticcall
+   ```
+3. **Build `PackedUserOperation`** using `web3dart`
+   ```dart
+   // v0.7 layout — you know this from Erc20Paymaster.sol:
+   // accountGasLimits = (verificationGasLimit << 128) | callGasLimit
+   // gasFees = (maxPriorityFeePerGas << 128) | maxFeePerGas
+   // paymasterAndData = paymaster ++ verifyGasLimit(16b) ++ postOpGasLimit(16b) ++ customData
+   ```
+4. **Estimate gas** — POST to Pimlico RPC: `eth_estimateUserOperationGas`
+5. **Call `/sponsor`** → get back `paymasterAndData`, inject into UserOp
+6. **Sign UserOp hash** via WalletConnect (user approves in their wallet)
+7. **Submit** — POST to Pimlico RPC: `eth_sendUserOperation`
+8. **Poll** `eth_getUserOperationReceipt` until `receipt != null`
+
+Happy path to validate end-to-end: USDC `approve` + `transfer` in one
+`executeBatch` UserOp. If this works, everything works.
+
+**Day 11–12: Harden before mainnet**
+
+Security:
+- Move `verifyingSigner` key from env var to AWS KMS / GCP KMS
+- Verify the key never touches RAM in plaintext (use KMS sign API directly)
+- Add `validUntil = now + 3 minutes` on every approval (short expiry = limited replay window)
+
+Limits:
+- Per-user daily cap: $50 USDC equivalent (adjust for your use case)
+- Global daily kill switch: $500 total — if hit, `/sponsor` returns 503
+- Max `maxTokenCost`: cap at 2× estimated cost so a buggy estimate can't overcharge
+
+Failure modes to test on Sepolia:
+- Insufficient USDC balance → backend rejects before signing
+- Insufficient USDC allowance → `validatePaymasterUserOp` reverts
+- Expired `validUntil` → EntryPoint returns `SIG_VALIDATION_FAILED`
+- Gas estimate fails (bad callData) → backend rejects, no signature issued
+- User revokes USDC allowance between validation + `postOp` → paymaster eats
+  that gas, `postOpReverted` mode, no infinite loop (verify this on Sepolia!)
+
+Monitoring:
+- Alert when paymaster ETH deposit < 0.2 ETH
+- Alert when backend error rate > 1%
+- Log every `/sponsor` call with sender + estimated cost
 
 **Day 13: Mainnet deploy**
-- Deploy `SingletonPaymaster` to mainnet
-- Fund with **small** initial deposit (0.1 ETH max)
-- Cap per-user spend in backend logic
-- Soft launch to a few test users
+
+Same steps as Sepolia, with real addresses:
+```solidity
+// mainnet USDC
+addToken(0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48,
+         0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419, 6);
+```
+
+Deployment checklist:
+- [ ] Deposit **0.1 ETH max** — refill manually as confidence grows
+- [ ] Stake 0.1 ETH with 1-day unstake delay
+- [ ] Set `verifyingSigner` to KMS-backed address (not a hot key)
+- [ ] Per-user cap and global kill switch active on backend
+- [ ] Deposit balance alert set up
+- [ ] Test one internal UserOp before any public access
+- [ ] Soft launch to 2–3 internal users, monitor every transaction manually
 
 **Day 14: Buffer**
-- You will need this. Something will break.
+
+You will need this. Something will break — a gas estimate off by 10%,
+a WalletConnect quirk, a Pimlico RPC timeout. Budget the full day for it.
 
 ## After ship
 
-- Add USDT support
-- Migrate signer key to HSM
-- Add alerting on deposit balance + bundler EOA balance
-- Investigate self-hosting bundler if costs justify it
-- Plan v0.8 / EIP-7702 migration
+| Priority | Task |
+|---|---|
+| 🔴 High | Automate deposit refill alerts + monitoring |
+| 🔴 High | Add USDT support |
+| 🟡 Medium | In-app key generation (Flutter `flutter_secure_storage` + iCloud/Google Drive backup) |
+| 🟡 Medium | Social recovery via Kernel guardians (for in-app keys) |
+| 🟢 Low | Self-hosted bundler (`rundler`) when Pimlico costs justify it |
+| 🟢 Low | v0.8 / EIP-7702 migration (EOA users get AA without deploying account) |
+| 🟢 Low | Multi-chain support (Base, Arbitrum) |
 
 ---
 
