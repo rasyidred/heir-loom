@@ -83,7 +83,7 @@ contract SmartAccount is IAccount, Ownable {
         PackedUserOperation calldata userOp,
         bytes32 userOpHash,
         uint256 missingAccountFunds
-    ) external requireFromEntryPoint returns (uint256 validationData) {
+    ) external virtual requireFromEntryPoint returns (uint256 validationData) {
         validationData = _validateSignature(userOp, userOpHash);
 
         // _validateNonce()
