@@ -41,6 +41,26 @@ take full control of the account — no court orders, no seed phrase, no off-cha
 
 ---
 
+## How it Works (Simply)
+
+> Full analogy walkthrough in [EXPLAINER.md](EXPLAINER.md).
+
+| Technical Term | Plain English |
+|----------------|--------------|
+| Normal wallet (EOA) | A plain locked box — one key, no rules |
+| Smart Account | A programmable vending machine with custom rules |
+| Bundler | A delivery person who carries your signed note to the machine |
+| EntryPoint | A neutral referee who checks every note is legitimate |
+| Paymaster | A sponsor who covers the delivery fee, gets paid back in USDC |
+| `HeirloomAccount` | A vending machine that writes today's date on a sticky note every time you use it |
+| `lastActivity` | The sticky note — updated on every valid transaction |
+| `inactivityTimeout` | The rule: "if nobody visits for 365 days, let my heir in" |
+| `claimOwnership()` | The heir walking up and saying "it's been too long, I'm taking over" |
+
+The key insight: on Ethereum, a normal wallet is just a locked box — if you lose the key or disappear, everything inside is gone. Heirloom upgrades the box into a programmable machine that automatically hands the keys to a trusted person if you go quiet long enough.
+
+---
+
 ## Stack
 
 See [STACK.md](STACK.md) for the full breakdown. Summary:
